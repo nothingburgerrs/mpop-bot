@@ -2049,25 +2049,40 @@ async def newpost(interaction: discord.Interaction, group_name: str, post_type: 
     group_entry = group_data[group_name_upper]
     base_pop = get_group_derived_popularity(group_entry)
 
-    variance = random.uniform(0.6, 1.4)
-    likes = max(100, int(base_pop * 30 * variance))
-    comments = max(10, int(base_pop * 3 * variance))
-
-    popularity_gain = random.randint(1, 5)
-    went_viral = False
-
-    if random.random() < 0.12:
-        viral_popularity_boost = random.randint(15, 30)
-        popularity_gain += viral_popularity_boost
-        went_viral = True
-
+    # Gather featured members first — their skills shape how the post performs.
     participating_members = []
     if members:
         member_names = [m.strip().upper() for m in members.split(',')]
         for m in group_entry.get('members', []):
             if isinstance(m, dict) and m.get('name', '').upper() in member_names:
                 participating_members.append(m)
-    
+
+    # Featured idols' overall skill boosts engagement; their Stage skill boosts
+    # the viral chance. An untrained-but-hyped roster drags reach via sentiment.
+    skill_mult = 1.0
+    viral_chance = 0.12
+    if participating_members:
+        avg_skill = sum(get_member_avg_skill(m) for m in participating_members) / len(participating_members)
+        avg_stage = sum(m.get('skills', {}).get('stage', {}).get('value', 30) for m in participating_members) / len(participating_members)
+        skill_mult = 0.85 + 0.5 * (avg_skill / 100.0)            # 0.85x (untrained) .. 1.35x (elite)
+        viral_chance = min(0.35, 0.12 + (avg_stage - 30) / 300)  # strong stage presence -> up to ~35%
+    sentiment_mult = get_group_sentiment_multiplier(group_entry)
+
+    variance = random.uniform(0.75, 1.3)
+    # Engagement scales with popularity (mild super-linear so the biggest groups
+    # hit real-world numbers), then featured-idol skill and public sentiment.
+    base_likes = base_pop * 45 + (base_pop ** 2) * 0.005
+    likes = max(500, int(base_likes * variance * skill_mult * sentiment_mult))
+    comments = max(20, int(likes * random.uniform(0.012, 0.03)))
+
+    popularity_gain = random.randint(1, 5)
+    went_viral = False
+
+    if random.random() < viral_chance:
+        viral_popularity_boost = random.randint(15, 30)
+        popularity_gain += viral_popularity_boost
+        went_viral = True
+
     if participating_members:
         pop_per_member = max(1, popularity_gain // len(participating_members))
         for m in participating_members:
@@ -2341,87 +2356,6 @@ async def perform(interaction: discord.Interaction, group_name: str):
 
 # === MEMBER MANAGEMENT COMMANDS ===
 
-@bot.tree.command(description="Add members to your group (comma-separated for multiple).")
-@app_commands.describe(group_name="The name of your group.", member_names="Member name(s) - separate multiple with commas (e.g. 'Lisa, Jisoo, Rose')")
-@app_commands.autocomplete(group_name=user_group_autocomplete)
-async def addmember(interaction: discord.Interaction, group_name: str, member_names: str):
-    user_id = str(interaction.user.id)
-    group_name_upper = group_name.upper()
-    
-    if group_name_upper not in group_data:
-        await interaction.response.send_message(f"Group `{group_name}` not found.", ephemeral=True)
-        return
-    
-    if not is_user_group_owner(user_id, group_name_upper):
-        await interaction.response.send_message(f"You do not manage the company that owns '{group_name}'.", ephemeral=True)
-        return
-    
-    group_entry = group_data[group_name_upper]
-    
-    if group_entry.get('is_disbanded'):
-        await interaction.response.send_message(f"Cannot add members to a disbanded group.", ephemeral=True)
-        return
-    
-    if group_entry.get('is_subunit'):
-        await interaction.response.send_message(f"Cannot add members directly to subunits. Add them to the parent group first.", ephemeral=True)
-        return
-    
-    members = group_entry.get('members', [])
-    
-    names_to_add = [n.strip().title() for n in member_names.split(',') if n.strip()]
-    
-    if not names_to_add:
-        await interaction.response.send_message("Please provide at least one member name.", ephemeral=True)
-        return
-    
-    added = []
-    errors = []
-    
-    for member_name_clean in names_to_add:
-        if len(member_name_clean) < 2 or len(member_name_clean) > 20:
-            errors.append(f"{member_name_clean}: name must be 2-20 characters")
-            continue
-        
-        if member_name_clean in members:
-            errors.append(f"{member_name_clean}: already a member")
-            continue
-        
-        if len(members) >= 20:
-            errors.append(f"{member_name_clean}: group at max capacity (20)")
-            break
-        
-        members.append(member_name_clean)
-        added.append(member_name_clean)
-        
-        group_entry.setdefault('recent_events', [])
-        group_entry['recent_events'].append({
-            'type': 'member_added',
-            'member': member_name_clean,
-            'date': datetime.now().isoformat()
-        })
-    
-    if len(group_entry.get('recent_events', [])) > 20:
-        group_entry['recent_events'] = group_entry['recent_events'][-20:]
-    
-    group_entry['members'] = members
-    save_data()
-    
-    if not added and errors:
-        await interaction.response.send_message(f"No members added:\n" + "\n".join(errors), ephemeral=True)
-        return
-    
-    embed = discord.Embed(
-        title=f"Members Updated - {group_name_upper}",
-        description=f"Added: **{', '.join(added)}**" if added else "No new members added",
-        color=discord.Color.from_rgb(255, 105, 180)
-    )
-    embed.add_field(name="Total Members", value=f"{len(members)}/20", inline=True)
-    
-    if errors:
-        embed.add_field(name="Skipped", value="\n".join(errors), inline=False)
-    
-    await interaction.response.send_message(embed=embed)
-
 
 @bot.tree.command(description="Remove a member from your group.")
 @app_commands.describe(group_name="The name of your group.", member_name="The name of the member to remove.")
@@ -2688,7 +2622,7 @@ async def groupmembers(interaction: discord.Interaction, group_name: str):
             member_list = member_list[:1000].rsplit("\n", 1)[0] + "\n…"
         embed.add_field(name=f"Roster ({len(members)} members)", value=member_list, inline=False)
     else:
-        embed.add_field(name="Roster", value="No members added yet. Use `/addmember` to add members!", inline=False)
+        embed.add_field(name="Roster", value="No members added yet. Use `/addmembers` to add members!", inline=False)
     
     embed.add_field(name="Company", value=group_entry.get('company', 'Unknown'), inline=True)
     embed.add_field(name="Status", value="Disbanded" if group_entry.get('is_disbanded') else "Active", inline=True)
@@ -5331,16 +5265,22 @@ async def view_group(interaction: discord.Interaction, group_name: str):
     else:
         embed.add_field(name="Discography", value="No albums yet", inline=False)
     
-    prereleases_list = group_info.get('prereleases', [])
     active_preorders = []
-    for pr_name in prereleases_list:
-        pr_entry = preorder_data.get(pr_name) or album_data.get(pr_name, {})
-        if pr_entry.get('status') == 'open' or pr_entry.get('is_preorder'):
-            preorder_count = pr_entry.get('preorders', 0)
-            active_preorders.append(f"**{pr_name}** — {format_number(preorder_count)} pre-orders")
-    
+    for pr_entry in preorder_data.values():
+        if pr_entry.get('group') != group_name_upper:
+            continue
+        if pr_entry.get('status') != 'open':
+            continue
+        album_label = pr_entry.get('album_name', 'Unknown')
+        preorder_count = pr_entry.get('preordered', 0)
+        stock = pr_entry.get('stock', 0)
+        active_preorders.append(
+            f"**{album_label}** — {format_number(preorder_count)} pre-orders"
+            + (f" / {format_number(stock)} stock" if stock else "")
+        )
+
     if active_preorders:
-        embed.add_field(name="📦 Pre-Orders", value="\n".join(active_preorders[:3]), inline=False)
+        embed.add_field(name="📦 Pre-Orders", value="\n".join(active_preorders[:5]), inline=False)
 
     embed.set_footer(text=f"Debut: {group_info.get('debut_date', 'N/A')}")
     
@@ -7870,7 +7810,7 @@ async def createsubunit(
     
     parent_members = parent_entry.get('members', [])
     if not parent_members:
-        await interaction.response.send_message(f"❌ Parent group has no members. Add members first with `/addmember`.", ephemeral=True)
+        await interaction.response.send_message(f"❌ Parent group has no members. Add members first with `/addmembers`.", ephemeral=True)
         return
     
     member_list = [m.strip().title() for m in members.split(',')]
@@ -9447,6 +9387,99 @@ def get_group_derived_popularity(group_entry: dict) -> int:
     return sum(member_pops)
 
 
+# === BRAND REPUTATION SYSTEM ===
+# A member's brand reputation = their visibility (popularity) realized through
+# proven talent (skills). A hugely popular idol with weak skills only cashes in
+# a fraction of their potential ("all visuals, no talent" antis) and mildly
+# drags the group's general-public reach; training the skills up flips that into
+# a boost. Top-ranked idols server-wide lift their group's monthly listeners.
+
+def get_member_avg_skill(member: dict) -> float:
+    """Average of a member's three trainable skills (vocal/dance/stage), 30-100."""
+    skills = member.get('skills', {}) or {}
+    vals = [skills.get(s, {}).get('value', 30) for s in ('vocal', 'dance', 'stage')]
+    return sum(vals) / len(vals) if vals else 30.0
+
+
+def get_member_reputation(member: dict) -> int:
+    """Brand reputation: popularity scaled by how 'proven' the member is.
+    talent_factor runs 0.58 (min skills) -> 1.0 (maxed) so a hyped-but-untrained
+    idol is underrated until they train up (the Wonhee-style redemption arc)."""
+    pop = member.get('popularity', 50)
+    avg_skill = min(100.0, get_member_avg_skill(member))
+    talent_factor = 0.4 + 0.6 * (avg_skill / 100.0)   # 0.58 .. 1.0
+    return max(0, int(pop * talent_factor))
+
+
+def get_member_perception(member: dict):
+    """Public perception -> (label, sentiment). sentiment is a small signed number
+    feeding the group's general-public reach. Only notably-visible idols draw
+    public criticism for weak skills (realistic sting)."""
+    avg_skill = get_member_avg_skill(member)
+    pop = member.get('popularity', 50)
+    if pop >= 150 and avg_skill < 45:
+        return ("🥀 Facing 'all visuals, no talent' criticism", -1)
+    if avg_skill < 50:
+        return ("🌱 Rookie — still proving themselves", 0)
+    if avg_skill < 75:
+        return ("📈 Winning the public over", 1)
+    return ("💖 Beloved by the general public", 2)
+
+
+def get_brand_reputation_ranking():
+    """Server-wide ranking of idols in active groups by brand reputation.
+    Returns (ranked_entries, rank_map) where rank_map maps
+    (group_name, member_name) -> 1-indexed rank."""
+    entries = []
+    for gname, gentry in group_data.items():
+        if gentry.get('is_disbanded'):
+            continue
+        for m in gentry.get('members', []):
+            if not isinstance(m, dict):
+                continue
+            entries.append({
+                'group': gname,
+                'name': m.get('name', '?'),
+                'reputation': get_member_reputation(m),
+                'member': m,
+            })
+    entries.sort(key=lambda e: e['reputation'], reverse=True)
+    rank_map = {(e['group'], e['name']): i + 1 for i, e in enumerate(entries)}
+    return entries, rank_map
+
+
+def get_group_sentiment_multiplier(group_entry: dict) -> float:
+    """Live multiplier (~0.7-1.4) from members' public perception. Untrained-but-
+    hyped rosters mildly drag reach; beloved idols lift it."""
+    members = [m for m in group_entry.get('members', []) if isinstance(m, dict)]
+    if not members:
+        return 1.0
+    total = sum(get_member_perception(m)[1] for m in members)
+    return max(0.7, min(1.4, 1.0 + total * 0.01))
+
+
+def get_group_brand_reach(group_name: str, group_entry: dict, rank_map: dict) -> float:
+    """Multiplier (>=1.0, capped +50%) rewarding a group for placing members high
+    on the server-wide brand-reputation leaderboard. One #1 idol is a small
+    nudge; several members inside the top 20 stack into a noticeable lift."""
+    reach = 0.0
+    for m in group_entry.get('members', []):
+        if not isinstance(m, dict):
+            continue
+        rank = rank_map.get((group_name, m.get('name', '?')))
+        if rank is None:
+            continue
+        if rank == 1:
+            reach += 0.08
+        elif rank <= 5:
+            reach += 0.05
+        elif rank <= 10:
+            reach += 0.03
+        elif rank <= 20:
+            reach += 0.015
+    return 1.0 + min(0.5, reach)
+
+
 def get_demographic_multipliers(group_entry: dict) -> dict:
     """Calculate multipliers based on average fan demographics across all members.
     Returns: {streams_mult, sales_mult, fandom_mult, gp_mult, viral_mult}
@@ -9792,7 +9825,18 @@ async def member(interaction: discord.Interaction, member: str):
         f"🎭 Stage: **{skills.get('stage', {}).get('value', 30)}** / {skills.get('stage', {}).get('cap', 100)}"
     )
     embed.add_field(name="Skills", value=skill_text, inline=False)
-    
+
+    _rep_entries, _rank_map = get_brand_reputation_ranking()
+    rep = get_member_reputation(member_data)
+    perc_label, _ = get_member_perception(member_data)
+    rank = _rank_map.get((group_name, member_data.get('name')))
+    rank_txt = f" • **#{rank}** server-wide" if rank else ""
+    embed.add_field(
+        name="🏆 Brand Reputation",
+        value=f"**{rep:,}**{rank_txt}\n{perc_label}",
+        inline=False
+    )
+
     fan_ratios = member_data.get('fan_ratios', {'teen': 0.5, 'adult': 0.5, 'female': 0.5, 'male': 0.5})
     if not fan_ratios:
         fan_ratios = {'teen': 0.5, 'adult': 0.5, 'female': 0.5, 'male': 0.5}
@@ -9815,6 +9859,35 @@ async def member(interaction: discord.Interaction, member: str):
     
     view = MemberView(group_name, member_data, is_owner, interaction.user.id)
     await interaction.response.send_message(embed=embed, view=view)
+
+
+@bot.tree.command(description="See the server-wide idol brand reputation ranking.")
+async def brandreputation(interaction: discord.Interaction):
+    entries, _ = get_brand_reputation_ranking()
+    if not entries:
+        await interaction.response.send_message(
+            "No idols to rank yet — add members with `/addmembers` and train them with `/train`.",
+            ephemeral=True
+        )
+        return
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = []
+    for i, e in enumerate(entries[:15], start=1):
+        badge = medals.get(i, f"**{i}.**")
+        perc_emoji = get_member_perception(e['member'])[0].split(' ', 1)[0]
+        lines.append(f"{badge} **{e['name']}** · {e['group']} — {e['reputation']:,} {perc_emoji}")
+
+    embed = discord.Embed(
+        title="🏆 Idol Brand Reputation — Top 15",
+        description="\n".join(lines),
+        color=discord.Color.from_rgb(255, 105, 180)
+    )
+    embed.set_footer(
+        text="Reputation = popularity × proven talent. Train skills with /train to climb • "
+             "Top idols lift their group's monthly listeners & deals."
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(description="Add members to a group (comma-separated names).")
@@ -11334,7 +11407,27 @@ async def spotify(interaction: discord.Interaction, group_name: str):
     top_tracks = tracks[:min(len(tracks), 10, ideal_track_rows)]
 
     total_streams = sum(album_data[a].get("streams", 0) for a in album_names)
-    monthly_listeners = int(g.get("popularity", 0) * 280 + total_streams * 0.001)
+    # Monthly listeners = general-public REACH, not fanbase intensity. Two groups
+    # with the same catalog can differ wildly: a high general-public (gp) group
+    # (e.g. ILLIT-type) reaches lots of casual unique listeners, while a
+    # fanbase-heavy group (e.g. aespa-type) racks up streams via heavy repeat
+    # play from fewer people -> more streams but fewer monthly listeners.
+    # So: sqrt(streams) for diminishing catalog reach, modulated by the group's
+    # gp-vs-fanbase mix, plus a small popularity floor for hyped rookies.
+    gp = g.get("gp", 30)
+    fanbase = g.get("fanbase", 50)
+    gp_share = gp / (gp + fanbase) if (gp + fanbase) > 0 else 0.4  # 0..1
+    appeal = min(1.55, max(0.25, 1.0 + (gp_share - 0.5) * 2.0))
+    monthly_listeners = int((max(0, total_streams) ** 0.5) * 400 * appeal + g.get("popularity", 0) * 50)
+    # Brand-reputation reach: beloved idols lift general-public listeners, an
+    # untrained-but-hyped roster mildly drags it, and placing members high on the
+    # server-wide brand ranking stacks into a noticeable lift.
+    _, _rep_ranks = get_brand_reputation_ranking()
+    monthly_listeners = int(
+        monthly_listeners
+        * get_group_sentiment_multiplier(g)
+        * get_group_brand_reach(group_name_upper, g, _rep_ranks)
+    )
 
     header_url = sanitize_url(
         g.get("banner_url") or g.get("profile_picture")
