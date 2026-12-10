@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 cloudflared
 .env
+
+# Never commit live data or secrets
+data*.json
+backups/
+bot_heartbeat.txt
+.local/
+.cache/
